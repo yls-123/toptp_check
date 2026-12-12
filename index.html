@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>离线 TOTP 验证器</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+      color: #172521;
+      background: #f2f5f1;
+      font-synthesis: none;
+    }
+    * { box-sizing: border-box; }
+    body {
+      min-height: 100vh;
+      margin: 0;
+      padding: 40px 16px;
+      display: grid;
+      place-items: center;
+    }
+    main {
+      width: min(100%, 480px);
+      padding: 32px;
+      border: 1px solid #dfe7df;
+      border-radius: 20px;
+      background: #fff;
+      box-shadow: 0 18px 50px #183a2510;
+    }
+    h1 { margin: 0; font-size: 25px; letter-spacing: -.03em; }
+    .intro { margin: 8px 0 26px; color: #63736a; font-size: 14px; line-height: 1.6; }
+    label { display: block; margin: 18px 0 8px; font-size: 13px; font-weight: 650; }
+    input {
+      width: 100%;
+      min-height: 46px;
+      padding: 11px 13px;
+      border: 1px solid #d5ded6;
+      border-radius: 10px;
+      outline: none;
+      color: inherit;
+      background: #fff;
+      font: inherit;
+    }
+    input:focus { border-color: #29835e; box-shadow: 0 0 0 3px #29835e20; }
+    #secret { font-family: ui-monospace, Consolas, monospace; letter-spacing: .04em; }
+    .code-panel {
+      margin-top: 22px;
+      padding: 20px;
+      border-radius: 14px;
+      background: #f2f7f3;
+      text-align: center;
+    }
+    .code-label { color: #63736a; font-size: 12px; }
+    .code-row { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 7px 0 12px; }
+    #current-code { font: 700 36px/1.2 ui-monospace, Consolas, monospace; letter-spacing: .16em; }
+    button {
+      min-height: 40px;
+      padding: 9px 14px;
+      border: 0;
+      border-radius: 9px;
+      color: #fff;
+      background: #247451;
+      font: inherit;
+      font-weight: 650;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button:hover { background: #1b6142; }
+    button:focus-visible { outline: 3px solid #80c5a1; outline-offset: 2px; }
+    button.secondary { min-height: 34px; padding: 6px 10px; color: #315544; background: #e2eee6; font-size: 12px; }
+    button.secondary:hover { background: #d4e6da; }
+    .timer { display: flex; align-items: center; gap: 9px; color: #63736a; font-size: 12px; }
+    progress { width: 100%; height: 5px; accent-color: #29835e; }
+    .verify { margin-top: 24px; padding-top: 3px; border-top: 1px solid #edf0ed; }
+    .verify-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; }
+    #candidate { font: 600 18px ui-monospace, Consolas, monospace; letter-spacing: .14em; }
+    #status { min-height: 22px; margin: 11px 0 0; font-size: 13px; line-height: 1.55; }
+    #status[data-kind="success"] { color: #176b43; }
+    #status[data-kind="error"] { color: #b33e35; }
+    .note { margin: 22px 0 0; color: #7a877f; font-size: 11px; line-height: 1.6; }
+    @media (max-width: 420px) {
+      main { padding: 24px 20px; }
+      #current-code { font-size: 30px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>离线 TOTP 验证器</h1>
+    <p class="intro">输入 Base32 密钥，生成一次性验证码，或校验你收到的验证码。</p>
+
+    <label for="secret">Base32 密钥</label>
+    <input id="secret" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="例如：GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ">
+
+    <section class="code-panel" aria-label="当前验证码">
+      <div class="code-label">当前验证码</div>
+      <div class="code-row">
+        <output id="current-code" aria-live="polite">------</output>
+        <button id="copy" class="secondary" type="button" disabled>复制</button>
+      </div>
+      <div class="timer"><progress id="progress" max="30" value="0"></progress><span id="remaining">-- 秒</span></div>
+    </section>
+
+    <form id="verify-form" class="verify" novalidate>
+      <label for="candidate">校验 6 位验证码</label>
+      <div class="verify-row">
+        <input id="candidate" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="输入验证码" aria-describedby="status">
+        <button type="submit">验证</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+    </form>
+
+    <p class="note">使用 HMAC-SHA1、30 秒周期和 6 位验证码。校验会接受当前及前后各一个时间段。密钥只在此页面打开期间使用，不会保存或发送。</p>
+  </main>
+
+  <script>
+    "use strict";
+
+    const secretInput = document.querySelector("#secret");
+    const codeOutput = document.querySelector("#current-code");
+    const copyButton = document.querySelector("#copy");
+    const progress = document.querySelector("#progress");
+    const remaining = document.querySelector("#remaining");
+    const candidateInput = document.querySelector("#candidate");
+    const verifyForm = document.querySelector("#verify-form");
+    const status = document.querySelector("#status");
+    let currentSecret = null;
+    let refreshId = 0;
+    let lastShownCode = "";
+    let secretRequest = 0;
+
+    function decodeBase32(value) {
+      let text = value.toUpperCase().replace(/\s/g, "");
+      if (!text) throw new Error("请输入 Base32 密钥。");
+      if (!/^[A-Z2-7]+=*$/.test(text)) throw new Error("密钥格式无效：请使用 Base32 字符 A–Z、2–7。");
+      text = text.replace(/=+$/, "");
+      if ([1, 3, 6].includes(text.length % 8)) throw new Error("密钥格式无效：Base32 长度不正确。");
+
+      const bytes = [];
+      let buffer = 0;
+      let bits = 0;
+      for (const char of text) {
+        const code = char.charCodeAt(0);
+        const value = code >= 50 && code <= 55 ? code - 50 + 26 : code - 65;
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if (bits >= 8) {
+          bits -= 8;
+          bytes.push((buffer >> bits) & 255);
+          buffer &= (1 << bits) - 1;
+        }
+      }
+      if (bits && buffer !== 0) throw new Error("密钥格式无效：Base32 末尾填充位不正确。");
+      if (!bytes.length) throw new Error("密钥格式无效：密钥长度不足。");
+      return new Uint8Array(bytes);
+    }
+
+    async function importSecret(bytes) {
+      if (!globalThis.crypto?.subtle) throw new Error("此浏览器不支持本地加密计算，请使用较新版本的浏览器。");
+      return crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+    }
+
+    async function totp(key, timeMs = Date.now()) {
+      const counter = BigInt(Math.floor(timeMs / 1000 / 30));
+      const message = new Uint8Array(8);
+      new DataView(message.buffer).setBigUint64(0, counter);
+      const digest = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
+      const offset = digest[digest.length - 1] & 0x0f;
+      const binary = ((digest[offset] & 0x7f) << 24)
+        | ((digest[offset + 1] & 0xff) << 16)
+        | ((digest[offset + 2] & 0xff) << 8)
+        | (digest[offset + 3] & 0xff);
+      return String(binary % 1_000_000).padStart(6, "0");
+    }
+
+    function showStatus(message, kind = "") {
+      status.textContent = message;
+      status.dataset.kind = kind;
+    }
+
+    async function updateCode() {
+      const now = Date.now();
+      const seconds = Math.floor(now / 1000);
+      const left = 30 - (seconds % 30);
+      progress.value = 30 - left;
+      remaining.textContent = `${left} 秒`;
+      if (!currentSecret) return;
+      try {
+        const code = await totp(currentSecret, now);
+        if (code !== lastShownCode) {
+          codeOutput.textContent = code;
+          lastShownCode = code;
+        }
+        copyButton.disabled = false;
+      } catch {
+        codeOutput.textContent = "------";
+        showStatus("生成验证码失败，请检查浏览器是否支持 Web Crypto。", "error");
+      }
+    }
+
+    function clearSecretState() {
+      currentSecret = null;
+      lastShownCode = "";
+      codeOutput.textContent = "------";
+      copyButton.disabled = true;
+      showStatus("");
+    }
+
+    secretInput.addEventListener("input", async () => {
+      const request = ++secretRequest;
+      const value = secretInput.value;
+      clearSecretState();
+      if (!value.trim()) return;
+      try {
+        const secret = await importSecret(decodeBase32(value));
+        if (request !== secretRequest) return;
+        currentSecret = secret;
+        await updateCode();
+      } catch (error) {
+        if (request === secretRequest) showStatus(error.message || "无法读取密钥。", "error");
+      }
+    });
+
+    verifyForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!currentSecret) {
+        showStatus("请先输入有效的 Base32 密钥。", "error");
+        secretInput.focus();
+        return;
+      }
+      const candidate = candidateInput.value.trim();
+      if (!/^\d{6}$/.test(candidate)) {
+        showStatus("请输入完整的 6 位数字验证码。", "error");
+        candidateInput.focus();
+        return;
+      }
+      const now = Date.now();
+      try {
+        for (const offset of [-30_000, 0, 30_000]) {
+          if (await totp(currentSecret, now + offset) === candidate) {
+            showStatus("验证码正确。", "success");
+            return;
+          }
+        }
+        showStatus("验证码不正确，或已超出有效时间范围。", "error");
+      } catch {
+        showStatus("校验失败，请检查浏览器是否支持 Web Crypto。", "error");
+      }
+    });
+
+    copyButton.addEventListener("click", async () => {
+      if (!lastShownCode) return;
+      try {
+        await navigator.clipboard.writeText(lastShownCode);
+        showStatus("验证码已复制。", "success");
+      } catch {
+        showStatus("复制失败，请手动选择验证码复制。", "error");
+      }
+    });
+
+    candidateInput.addEventListener("input", () => {
+      candidateInput.value = candidateInput.value.replace(/\D/g, "").slice(0, 6);
+      showStatus("");
+    });
+
+    updateCode();
+    refreshId = window.setInterval(updateCode, 250);
+    window.addEventListener("pagehide", () => window.clearInterval(refreshId), { once: true });
+  </script>
+</body>
+</html>
